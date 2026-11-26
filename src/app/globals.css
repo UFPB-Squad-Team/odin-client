@@ -5,17 +5,25 @@
 @tailwind utilities;
 
 @layer base {
-  html {
-    scroll-behavior: smooth !important;
+  @media (prefers-reduced-motion: no-preference) {
+    html {
+      scroll-behavior: smooth;
+    }
   }
 }
 
 :root {
+  --odin-font-scale: 1;
   --background: #f4f4f5;
   --foreground: #18181b;
   --panel: #ffffff;
   --panel-border: #d4d4d8;
   --accent: #22d3ee;
+  --border: var(--panel-border);
+  --muted: #f4f4f5;
+  --muted-foreground: #52525b;
+  --primary: #06b6d4;
+  --primary-foreground: #09090b;
   --tour-bg: #ffffff;
   --tour-text: #18181b;
   --tour-text-secondary: #3f3f46;
@@ -27,12 +35,52 @@
   --tour-button-hover: #e4e4e7;
 }
 
+html[data-font-scale="small"] {
+  --odin-font-scale: 0.8;
+}
+
+html[data-font-scale="default"] {
+  --odin-font-scale: 1;
+}
+
+html[data-font-scale="large"] {
+  --odin-font-scale: 1.2;
+}
+
+html[data-font-scale="extra-large"] {
+  --odin-font-scale: 1.4;
+}
+
+/* Map-rendered labels and hover content intentionally stay at map scale. */
+.odin-font-scale-excluded {
+  font-size: 16px !important;
+}
+
+.odin-font-scale-excluded .text-xs {
+  font-size: 12px !important;
+}
+
+.odin-font-scale-excluded .text-sm {
+  font-size: 14px !important;
+}
+
+@media (min-width: 640px) {
+  .odin-font-scale-excluded .sm\:text-sm {
+    font-size: 14px !important;
+  }
+}
+
 .dark {
   --background: #09090b;
   --foreground: #f4f4f5;
   --panel: #18181b;
   --panel-border: #3f3f46;
   --accent: #22d3ee;
+  --border: var(--panel-border);
+  --muted: #27272a;
+  --muted-foreground: #a1a1aa;
+  --primary: #22d3ee;
+  --primary-foreground: #09090b;
   --tour-bg: #18181b;
   --tour-text: #f4f4f5;
   --tour-text-secondary: #a1a1aa;
@@ -167,11 +215,26 @@
 body {
   color: var(--foreground);
   background: var(--background);
+  font-size: calc(1rem * var(--odin-font-scale));
   font-family: var(--font-geist-sans), Arial, Helvetica, sans-serif;
+}
+
+/* Barra indeterminada do feedback não-bloqueante do mapa (MapLoadingIndicator). */
+@keyframes odin-map-progress {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
 }
 
 @layer utilities {
   .text-balance {
     text-wrap: balance;
+  }
+
+  .animate-odin-map-progress {
+    animation: odin-map-progress 1.1s ease-in-out infinite;
   }
 }

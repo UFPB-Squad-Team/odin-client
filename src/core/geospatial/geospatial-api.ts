@@ -121,6 +121,8 @@ export async function listCamadas(
           geometry,
           properties: {
             ...item,
+            // Preserva a origem antes de normalizar a camada para "bairro".
+            source: item.source ?? (item.nivel === "setor" ? "setor_indicadores" : undefined),
             id: rawId,
             nome,
             nivel: "bairro",
@@ -165,10 +167,22 @@ export async function fetchMunicipiosGeoJSON(
  * Busca escolas como GeoJSON para a camada de mapa.
  * GET /api/v1/escolas/geojson/paraiba
  */
-export async function fetchSchoolsGeoJSON(): Promise<GeoJSONFeatureCollection | null> {
+export async function fetchSchoolsGeoJSON(
+  municipioId?: string | null,
+  selectedDependencia?: string[],
+): Promise<GeoJSONFeatureCollection | null> {
   if (!API_BASE_URL) return null;
 
-  const response = await fetch(`${API_BASE_URL}/escolas/geojson/paraiba`);
+  let url = `${API_BASE_URL}/escolas/geojson/paraiba`;
+  const params = new URLSearchParams();
+  if (municipioId) params.set("municipio_id", municipioId);
+  if (selectedDependencia && selectedDependencia.length > 0) {
+    params.set("dependencia_adm", selectedDependencia.join(","));
+  }
+  const queryString = params.toString();
+  if (queryString) url += `?${queryString}`;
+
+  const response = await fetch(url);
 
   if (!response.ok) return null;
 

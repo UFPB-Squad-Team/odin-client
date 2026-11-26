@@ -10,6 +10,12 @@ import Map, {
 } from "react-map-gl/maplibre";
 import type { StyleSpecification } from "maplibre-gl";
 import { useTheme } from "next-themes";
+import { useA11y } from "@/components/providers/a11y-provider";
+import {
+  getAccessibleLayerColors,
+  getSequentialRamp,
+} from "@/core/a11y/palettes";
+import { hexToRgba, sampleRampHex } from "@/core/a11y/oklab";
 import { useMapLayers } from "@/core/geospatial/use-map-layers";
 import { getModule } from "@/core/registry/module-registry";
 import { useChoropleth } from "@/core/choropleth/use-choropleth";
@@ -18,6 +24,8 @@ import { aggregateFeaturesInRadius } from "@/shell/components/radius-analysis/ag
 import { registerMarkerImages } from "@/shell/components/map-markers";
 import { ObservatorioMapTooltip } from "@/shell/components/observatorio-map-tooltip";
 import { MapLegend } from "@/shell/components/map-legend";
+import { MapLoadingIndicator } from "@/shell/components/map-loading-indicator";
+import { SetorDisclaimer } from "@/shell/components/setor-disclaimer";
 import { LAYER_STYLES, type GeoJSONFeature } from "@/core/types/geospatial";
 import type { ModuleIndicator } from "@/core/types/module";
 import type { Escola, ObservatoryLayer } from "@/core/types/territory";
@@ -43,6 +51,7 @@ type MapboxObservatorioMapProps = {
   radiusMode?: boolean;
   radiusMeters?: number;
   onRadiusResult?: (result: import("@/shell/components/radius-analysis").RadiusAnalysisResult | null) => void;
+  selectedDependencia?: string[];
 };
 
 type ViewState = {
@@ -146,6 +155,13 @@ const EMPTY_COLLECTION = {
   features: [],
 };
 
+// Janela de "assentamento" da câmera (move/zoom) antes de considerar o
+// viewport estável — dentro da faixa recomendada de 150–300ms.
+const VIEWPORT_SETTLE_MS = 200;
+// "auto": pill na 1ª carga (explícito), bar no refetch (discreta).
+// Force "bar" ou "pill" para usar uma única variante.
+const MAP_LOADING_INDICATOR_VARIANT: "bar" | "pill" | "auto" = "auto";
+
 function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value));
 }
@@ -216,7 +232,7 @@ function generateRadiusCircle(centerLng: number, centerLat: number, radiusMeters
     const angle = (2 * Math.PI * i) / segments;
     const lat = Math.asin(
       Math.sin((centerLat * Math.PI) / 180) * Math.cos(radiusMeters / R) +
-        Math.cos((centerLat * Math.PI) / 180) * Math.sin(radiusMeters / R) * Math.cos(angle),
+      Math.cos((centerLat * Math.PI) / 180) * Math.sin(radiusMeters / R) * Math.cos(angle),
     );
     const lng =
       ((centerLng * Math.PI) / 180) +
@@ -236,15 +252,15 @@ function resolveChoroplethFeatureId(
   const props = feature.properties as Record<string, unknown> | undefined;
   return normalizeId(
     feature.id ??
-      props?.id ??
-      props?.codarea ??
-      props?.municipioIdIbge ??
-      props?.municipio_id_ibge ??
-      props?.escola_id_inep ??
-      props?.inep ??
-      props?.codigo ??
-      props?.cod ??
-      "",
+    props?.id ??
+    props?.codarea ??
+    props?.municipioIdIbge ??
+    props?.municipio_id_ibge ??
+    props?.escola_id_inep ??
+    props?.inep ??
+    props?.codigo ??
+    props?.cod ??
+    "",
   );
 }
 
@@ -457,17 +473,28 @@ export function MapboxObservatorioMap({
   radiusMode = false,
   radiusMeters = 1000,
   onRadiusResult,
+  selectedDependencia,
 }: MapboxObservatorioMapProps) {
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [hoverTooltip, setHoverTooltip] = useState<HoverTooltipState | null>(null);
   const [radiusCenter, setRadiusCenter] = useState<[number, number] | null>(null);
   const mapRef = useRef<MapRef | null>(null);
   const { resolvedTheme } = useTheme();
+  // Preferências de acessibilidade (modo de visão de cores e contornos reforçados).
+  const { colorVisionMode, isAccessiblePalette, useStrongOutlines } = useA11y();
   const [mounted, setMounted] = useState(false);
   const [, setMarkersReady] = useState(false);
 
+  // Feedback de carregamento não-bloqueante: `viewportMoving` silencia o
+  // indicador enquanto o usuário está arrastando/zoomando (evita flicker).
+  const [viewportMoving, setViewportMoving] = useState(false);
+  const moveSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   useEffect(() => {
     setMounted(true);
+    return () => {
+      if (moveSettleTimerRef.current) clearTimeout(moveSettleTimerRef.current);
+    };
   }, []);
 
   // Register marker images on map load and style changes
@@ -502,11 +529,49 @@ export function MapboxObservatorioMap({
     collection,
     error,
     loading: layerLoading,
-  } = useMapLayers({ activeLayer, estadoId, municipioId, bairroId, zoom: viewState.zoom });
+    isInitialLoading,
+    isRefetching,
+  } = useMapLayers({
+    activeLayer,
+    estadoId,
+    municipioId,
+    bairroId,
+    zoom: viewState.zoom,
+    selectedDependencia: activeLayer === "escola" ? selectedDependencia : undefined,
+  });
 
-  const layerStyle = LAYER_STYLES[resolvedLayer];
+  // Identidade visual da camada. No modo acessível ela também vem da rampa do
+  // modo: o ciano/roxo/verde padrão é justamente o eixo confundido em CVD e, sem
+  // isso, a troca de modo não teria efeito visível sem um indicador ativo.
+  const accessibleLayerColors = useMemo(
+    () => getAccessibleLayerColors(resolvedLayer, colorVisionMode),
+    [colorVisionMode, resolvedLayer],
+  );
+  const layerStyle = useMemo(
+    () =>
+      accessibleLayerColors
+        ? { ...LAYER_STYLES[resolvedLayer], ...accessibleLayerColors }
+        : LAYER_STYLES[resolvedLayer],
+    [accessibleLayerColors, resolvedLayer],
+  );
+  const escolaPointColor = accessibleLayerColors?.color ?? "#06b6d4";
   const ids = useMemo(() => buildLayerIds(resolvedLayer), [resolvedLayer]);
   const geojsonData = collection ?? EMPTY_COLLECTION;
+  const hasSectorFallback = resolvedLayer === "bairro" && geojsonData.features.some(
+    ({ properties }) => properties.source === "setor_indicadores" || properties.tem_bairro_oficial === false,
+  );
+
+  const filteredEntities = useMemo(() => {
+    if (activeLayer !== "escola" || !selectedDependencia || selectedDependencia.length === 0) {
+      return entities;
+    }
+    return entities.filter((entity) => {
+      if (entity.kind !== "escola") return true;
+      const escola = entity.data as Escola;
+      const dep = escola.dependenciaAdministrativa?.toLowerCase() || escola.dependencia_adm?.toLowerCase() || "";
+      return selectedDependencia.some((d) => dep.includes(d));
+    });
+  }, [entities, activeLayer, selectedDependencia]);
 
   const { featureColors, stats } = useChoropleth({
     collection,
@@ -514,6 +579,7 @@ export function MapboxObservatorioMap({
     activeLayer: resolvedLayer,
     activeIndicatorId,
     simplifiedView: visualControls.simplifiedView,
+    colorVisionMode,
   });
 
   const activeModule = useMemo(() => (activeModuleId ? getModule(activeModuleId) : null), [activeModuleId]);
@@ -561,12 +627,25 @@ export function MapboxObservatorioMap({
   }, [visualControls.styleId]);
 
   const fillOpacityFactor = clamp(visualControls.fillOpacity / 100, 0.2, 1);
-  const effectiveFillOpacity = clamp(Math.min(layerStyle.opacity, 0.2) * fillOpacityFactor, 0.04, 0.32);
+  const baseFillOpacity = clamp(Math.min(layerStyle.opacity, 0.2) * fillOpacityFactor, 0.04, 0.32);
+  // Piso de contraste em modo acessível: a leitura da cor não pode depender de o
+  // slider de opacidade estar no máximo (WCAG 1.4.11 — contraste não textual).
+  const accessibleFillFloor = isAccessiblePalette ? (useStrongOutlines ? 0.6 : 0.45) : 0;
+  const effectiveFillOpacity = Math.max(baseFillOpacity, accessibleFillFloor);
   const pointScaleFactor = clamp(visualControls.pointScale / 100, 0.7, 1.6);
   const mapIsDark = isDarkMapStyle(visualControls.styleId);
   const appIsDark = mounted ? resolvedTheme === "dark" : false;
   const contrastStrokeColor = mapIsDark ? "rgba(255,255,255,0.88)" : "rgba(15,23,42,0.82)";
   const subtleOutlineColor = mapIsDark ? "rgba(255,255,255,0.34)" : "rgba(15,23,42,0.28)";
+  // Dupla codificação: com contornos reforçados os polígonos continuam separáveis
+  // mesmo quando a cor deixa de ser um bom discriminador (CVD / alto contraste).
+  const polygonOutlineColor = useStrongOutlines ? contrastStrokeColor : subtleOutlineColor;
+  const choroplethFillOpacity = hasChoropleth
+    ? useStrongOutlines
+      ? 0.92
+      : 0.82
+    : effectiveFillOpacity;
+  const polygonLineWidth = useStrongOutlines ? 2.2 : 1.35;
   const radiusFillOpacity = mapIsDark ? (appIsDark ? 0.24 : 0.2) : (appIsDark ? 0.28 : 0.24);
   const radiusLineOpacity = mapIsDark ? 0.95 : 0.88;
 
@@ -583,30 +662,55 @@ export function MapboxObservatorioMap({
     const sourceFeatures: PointFeature[] =
       features.length > 0
         ? features.flatMap((feature, index) => {
-            const centroid = getCentroid(feature);
-            if (!centroid) return [];
-            const rawProperties = feature.properties as Record<string, unknown>;
-            const rawIdeb = rawProperties.ideb;
-            const intensity =
-              typeof rawIdeb === "number"
-                ? Math.max(0.35, Math.min(1, rawIdeb / 10))
-                : Math.max(0.35, 1 - index * 0.08);
-            return [{
-              type: "Feature",
-              id: String(feature.id),
-              properties: { id: feature.properties.id, nome: feature.properties.nome, nivel: feature.properties.nivel, intensity },
-              geometry: { type: "Point", coordinates: centroid },
-            }];
-          })
-        : fallbackPreviewPoints.map((p) => ({
+          const centroid = getCentroid(feature);
+          if (!centroid) return [];
+          const rawProperties = feature.properties as Record<string, unknown>;
+          const rawIdeb = rawProperties.ideb;
+          const intensity =
+            typeof rawIdeb === "number"
+              ? Math.max(0.35, Math.min(1, rawIdeb / 10))
+              : Math.max(0.35, 1 - index * 0.08);
+          return [{
             type: "Feature",
-            id: p.id,
-            properties: { id: p.id, nome: p.nome, nivel: p.nivel, intensity: p.intensity },
-            geometry: { type: "Point", coordinates: p.coordinates },
-          }));
+            id: String(feature.id),
+            properties: { id: feature.properties.id, nome: feature.properties.nome, nivel: feature.properties.nivel, intensity },
+            geometry: { type: "Point", coordinates: centroid },
+          }];
+        })
+        : fallbackPreviewPoints.map((p) => ({
+          type: "Feature",
+          id: p.id,
+          properties: { id: p.id, nome: p.nome, nivel: p.nivel, intensity: p.intensity },
+          geometry: { type: "Point", coordinates: p.coordinates },
+        }));
 
     return { type: "FeatureCollection", features: sourceFeatures };
   }, [geojsonData, resolvedLayer]);
+
+  // Ciano→roxo é o eixo mais confundido em protanopia/deuteranopia: no modo
+  // acessível a camada de calor passa a usar a mesma rampa do modo de visão.
+  const heatColorExpression = useMemo<unknown>(() => {
+    const ramp = getSequentialRamp(colorVisionMode);
+    if (!ramp) {
+      return [
+        "interpolate", ["linear"], ["heatmap-density"],
+        0, "rgba(255,255,255,0)",
+        0.2, "rgba(120, 203, 255, 0.28)",
+        0.4, "rgba(45, 212, 191, 0.48)",
+        0.65, "rgba(168, 85, 247, 0.68)",
+        1, "rgba(14, 165, 233, 0.9)",
+      ];
+    }
+
+    return [
+      "interpolate", ["linear"], ["heatmap-density"],
+      0, "rgba(255,255,255,0)",
+      0.22, hexToRgba(sampleRampHex(ramp, 0.2), 0.26),
+      0.45, hexToRgba(sampleRampHex(ramp, 0.45), 0.5),
+      0.72, hexToRgba(sampleRampHex(ramp, 0.72), 0.72),
+      1, hexToRgba(ramp[ramp.length - 1], 0.92),
+    ];
+  }, [colorVisionMode]);
 
   const handleFeatureClick = (event: MapLayerMouseEvent) => {
     // Radius mode: compute aggregation instead of selecting entity
@@ -628,7 +732,7 @@ export function MapboxObservatorioMap({
     const { lng, lat } = event.lngLat;
     onViewStateChange({ longitude: lng, latitude: lat, zoom: viewState.zoom });
 
-    const entity = resolveEntityFromFeature(feature, entities);
+    const entity = resolveEntityFromFeature(feature, filteredEntities);
     if (entity) {
       onEntityClick(entity);
       return;
@@ -692,7 +796,7 @@ export function MapboxObservatorioMap({
       return;
     }
 
-    const entity = resolveEntityFromFeature(feature, entities);
+    const entity = resolveEntityFromFeature(feature, filteredEntities);
     const entityId = resolveChoroplethFeatureId(feature);
     const layer = resolveFeatureLayer(feature, resolvedLayer);
     const title = entity?.data.nome ?? resolveFeatureTitle(feature);
@@ -732,27 +836,55 @@ export function MapboxObservatorioMap({
     setCollapsedCards((current) => ({ ...current, [card]: !current[card] }));
   };
 
+  /**
+   * Sincroniza a câmera do Map controlado e "assenta" o viewport.
+   * Debounce: mantém o indicador oculto durante o gesto contínuo e o exibe
+   * apenas ~VIEWPORT_SETTLE_MS depois que o usuário para de mover/zoomar,
+   * momento em que uma nova request (uf/resolução/camada) pode estar em voo.
+   */
+  const handleViewMove = (next: ViewState) => {
+    onViewStateChange(next);
+    setViewportMoving(true);
+    if (moveSettleTimerRef.current) clearTimeout(moveSettleTimerRef.current);
+    moveSettleTimerRef.current = setTimeout(() => {
+      moveSettleTimerRef.current = null;
+      setViewportMoving(false);
+    }, VIEWPORT_SETTLE_MS);
+  };
+
+  const handleViewMoveEnd = (next: ViewState) => {
+    onViewStateChange(next);
+    if (moveSettleTimerRef.current) {
+      clearTimeout(moveSettleTimerRef.current);
+      moveSettleTimerRef.current = null;
+    }
+    setViewportMoving(false);
+  };
+
+  const dataPending = isLoading || layerLoading;
+  const indicatorVisible = !viewportMoving && dataPending;
+  const resolvedVariant: "bar" | "pill" =
+    MAP_LOADING_INDICATOR_VARIANT === "auto"
+      ? isInitialLoading && !isRefetching
+        ? "pill"
+        : "bar"
+      : MAP_LOADING_INDICATOR_VARIANT;
+
   return (
     <section className="relative h-full overflow-hidden bg-zinc-100 dark:bg-zinc-950/60">
-      {isLoading || layerLoading ? (
-        <div className="absolute inset-0 z-40 flex items-center justify-center bg-zinc-950/25 backdrop-blur-sm">
-          <div className="rounded-lg border border-zinc-300 bg-white/95 px-6 py-4 text-center shadow-lg dark:border-zinc-700 dark:bg-zinc-900/95">
-            <svg className="mx-auto h-6 w-6 animate-spin text-cyan-500" fill="none" viewBox="0 0 24 24">
-              <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-              <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
-            </svg>
-            <p className="mt-3 text-sm font-medium text-zinc-700 dark:text-zinc-200">
-              {error ? "Carregando fallback local..." : "Carregando geometrias..."}
-            </p>
-          </div>
-        </div>
-      ) : null}
+      <MapLoadingIndicator
+        visible={indicatorVisible}
+        variant={resolvedVariant}
+        label={error ? "Carregando fallback local..." : "Carregando dados..."}
+        align="top-center"
+      />
 
       <div className="absolute inset-0 z-0">
         <Map
           ref={mapRef}
           {...viewState}
-          onMove={(event) => onViewStateChange(event.viewState)}
+          onMove={(event) => handleViewMove(event.viewState)}
+          onMoveEnd={(event) => handleViewMoveEnd(event.viewState)}
           onLoad={handleMapLoad}
           onStyleData={handleStyleData}
           mapStyle={mapStyleUrl}
@@ -786,14 +918,7 @@ export function MapboxObservatorioMap({
                 "heatmap-intensity": ["interpolate", ["linear"], ["zoom"], 5, 0.6, 9, 1, 13, 1.4],
                 "heatmap-radius": ["interpolate", ["linear"], ["zoom"], 5, 18, 9, 30, 13, 42],
                 "heatmap-opacity": 0.85,
-                "heatmap-color": [
-                  "interpolate", ["linear"], ["heatmap-density"],
-                  0, "rgba(255,255,255,0)",
-                  0.2, "rgba(120, 203, 255, 0.28)",
-                  0.4, "rgba(45, 212, 191, 0.48)",
-                  0.65, "rgba(168, 85, 247, 0.68)",
-                  1, "rgba(14, 165, 233, 0.9)",
-                ],
+                "heatmap-color": heatColorExpression as never,
               }}
             />
             <Layer
@@ -815,8 +940,8 @@ export function MapboxObservatorioMap({
               filter={["!=", ["geometry-type"], "Point"]}
               paint={{
                 "fill-color": fillColorExpression,
-                "fill-opacity": hasChoropleth ? 0.82 : effectiveFillOpacity,
-                "fill-outline-color": subtleOutlineColor,
+                "fill-opacity": choroplethFillOpacity,
+                "fill-outline-color": polygonOutlineColor,
               }}
             />
             <Layer
@@ -829,7 +954,7 @@ export function MapboxObservatorioMap({
                   12, 6 * pointScaleFactor,
                   15, 9 * pointScaleFactor,
                 ],
-                "circle-color": resolvedLayer === "escola" ? "#06b6d4" : fillColorExpression,
+                "circle-color": resolvedLayer === "escola" ? escolaPointColor : fillColorExpression,
                 "circle-stroke-color": "#ffffff",
                 "circle-stroke-width": ["interpolate", ["linear"], ["zoom"], 9, 1.5, 15, 2.5],
                 "circle-opacity": 0.92,
@@ -838,7 +963,7 @@ export function MapboxObservatorioMap({
             <Layer
               id={ids.line}
               type="line"
-              paint={{ "line-color": layerStyle.hoverColor, "line-width": 1.35, "line-opacity": 0.9 }}
+              paint={{ "line-color": useStrongOutlines ? contrastStrokeColor : layerStyle.hoverColor, "line-width": polygonLineWidth, "line-opacity": 0.9 }}
               filter={["!=", ["geometry-type"], "Point"]}
             />
             <Layer
@@ -869,7 +994,11 @@ export function MapboxObservatorioMap({
               id={ids.selectedFill}
               type="fill"
               filter={selectedId ? ["all", ["!=", ["geometry-type"], "Point"], ["==", ["to-string", ["coalesce", ["get", "id"], ["to-string", ["id"]]]], selectedId]] : ["==", ["id"], "__none__"]}
-              paint={{ "fill-color": layerStyle.selectedColor, "fill-opacity": 0.7, "fill-outline-color": contrastStrokeColor }}
+              paint={{
+                "fill-color": layerStyle.selectedColor,
+                "fill-opacity": hasChoropleth ? 0.55 : 0.7,
+                "fill-outline-color": "#ffffff",
+              }}
             />
             <Layer
               id={ids.selectedPoint}
@@ -887,7 +1016,11 @@ export function MapboxObservatorioMap({
               id={ids.selectedLine}
               type="line"
               filter={selectedId ? ["all", ["!=", ["geometry-type"], "Point"], ["==", ["to-string", ["coalesce", ["get", "id"], ["to-string", ["id"]]]], selectedId]] : ["==", ["id"], "__none__"]}
-              paint={{ "line-color": contrastStrokeColor, "line-width": 3.2, "line-opacity": 1 }}
+              paint={{
+                "line-color": "#ffffff",
+                "line-width": 3.5,
+                "line-opacity": 1,
+              }}
             />
           </Source>
 
@@ -924,6 +1057,7 @@ export function MapboxObservatorioMap({
       </div>
 
       <div className="pointer-events-auto absolute left-2 bottom-2 z-30 flex w-[min(18rem,calc(100vw-1rem))] max-w-[18rem] flex-col gap-2 sm:bottom-4 sm:left-4 sm:w-[min(16rem,calc(100vw-1rem))] sm:max-w-[16rem]">
+        {hasSectorFallback && <SetorDisclaimer key={municipioId} />}
         {showLegend && activeIndicator && stats ? (
           <MapLegend
             indicatorLabel={activeIndicator.label}
@@ -934,6 +1068,8 @@ export function MapboxObservatorioMap({
             higherIsBetter={activeIndicator.higherIsBetter}
             comparisonMode={activeIndicator.comparisonMode}
             simplifiedView={visualControls.simplifiedView}
+            colorVisionMode={colorVisionMode}
+            noDataColor={layerStyle.color}
           />
         ) : null}
 
@@ -952,14 +1088,14 @@ export function MapboxObservatorioMap({
           </div>
 
           {!collapsedCards.entities ? (
-            <div className="max-h-[min(12.5rem,calc(100vh-20rem))] space-y-1 overflow-y-auto px-2.5 py-2 sm:max-h-[14rem] sm:px-3 odin-entity-scroll">
-              {entities.length === 0 ? (
+            <div className="max-h-[min(12.5rem,calc(100vh-20rem))] space-y-1 overflow-y-auto overscroll-contain px-2.5 py-2 sm:max-h-[14rem] sm:px-3 odin-entity-scroll">
+              {filteredEntities.length === 0 ? (
                 <p className="rounded-md border border-dashed border-zinc-300 px-2 py-2 text-[12px] text-zinc-600 dark:border-zinc-700 dark:text-zinc-300 sm:px-3 sm:text-sm">
                   Nenhuma entidade no recorte.
                 </p>
               ) : (
                 <div className="grid gap-1.5">
-                  {entities.map((entity) => {
+                  {filteredEntities.map((entity) => {
                     const entityId = entity.data.id;
                     const isSelected = entityId === selectedId;
                     const isHovered = entityId === hoveredId;

@@ -6,6 +6,8 @@ import { SmartSearchInput } from "@/shell/components/smart-search";
 import type { SearchResultItem } from "@/shell/services/universal-search";
 import type { Bairro, Estado, Municipio } from "@/core/types/territory";
 import type { ObservatoryLayer } from "@/core/types/territory";
+import type { DependenciaAdministrativa } from "@/core/types/comparision";
+import { formatEstadoLabel } from "@/core/territory/estados-nordeste";
 
 type SidebarProps = {
   activeLayer: ObservatoryLayer;
@@ -21,12 +23,20 @@ type SidebarProps = {
   onSetMunicipio: (municipioId: string | null) => void;
   onSearchSelect?: (item: SearchResultItem) => void;
   sidebarCollapsed: boolean;
+  selectedDependencia?: DependenciaAdministrativa[];
+  onToggleDependencia?: (dependencia: DependenciaAdministrativa) => void;
 };
 
 const LAYERS: Array<{ id: ObservatoryLayer; label: string }> = [
   { id: "municipio", label: "Município" },
   { id: "bairro", label: "Vizinhança" },
   { id: "escola", label: "Escola" },
+];
+
+const DEPENDENCIA_OPTIONS: Array<{ value: DependenciaAdministrativa; label: string }> = [
+  { value: "municipal", label: "Municipal" },
+  { value: "estadual", label: "Estadual" },
+  { value: "federal", label: "Federal" },
 ];
 
 const MIN_WIDTH = 300;
@@ -48,6 +58,8 @@ export function ObservatorioSidebar({
   onSetMunicipio,
   onSearchSelect,
   sidebarCollapsed,
+  selectedDependencia = [],
+  onToggleDependencia,
 }: SidebarProps) {
   const [sidebarWidth, setSidebarWidth] = useState(DEFAULT_WIDTH);
   const [isDragging, setIsDragging] = useState(false);
@@ -92,7 +104,10 @@ export function ObservatorioSidebar({
     };
   }, [isDragging, sidebarWidth]);
 
-  const estadoOptions = estados.map((e) => ({ id: e.id, label: e.nome }));
+  const estadoOptions = useMemo(
+    () => estados.map((estado) => ({ id: estado.id, label: formatEstadoLabel(estado) })),
+    [estados],
+  );
   const municipioOptions = municipios.map((m) => ({ id: m.id, label: m.nome }));
   const bairroOptions = useMemo(
     () =>
@@ -140,7 +155,7 @@ export function ObservatorioSidebar({
             />
           )}
 
-          <aside className="odin-scroll flex-1 overflow-y-auto p-5 flex flex-col gap-5">
+          <aside className="odin-scroll flex-1 overflow-y-auto overscroll-contain p-5 flex flex-col gap-5">
             <div className="shrink-0 rounded-xl border border-zinc-200 bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900/40 p-4">
               <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-cyan-600 dark:text-cyan-500">
                 Painel de Filtros
@@ -168,13 +183,18 @@ export function ObservatorioSidebar({
             </div>
 
             <div className="flex flex-col gap-4">
-              <SearchableCombobox
-                ariaLabel="Selecionar Estado"
-                label="ESTADO"
-                value={estadoId}
-                options={estadoOptions}
-                onSelect={onSetEstado}
-              />
+              <div className="flex flex-col gap-1.5">
+                <SearchableCombobox
+                  ariaLabel="Selecionar Estado"
+                  label="ESTADO"
+                  value={estadoId}
+                  options={estadoOptions}
+                  onSelect={onSetEstado}
+                />
+                <p className="text-[9px] text-zinc-500 dark:text-zinc-600">
+                  9 estados do Nordeste cobertos (AL, BA, CE, MA, PB, PE, PI, RN, SE).
+                </p>
+              </div>
 
               <SearchableCombobox
                 ariaLabel="Selecionar Município"
@@ -206,7 +226,7 @@ export function ObservatorioSidebar({
                   <button
                     key={layer.id}
                     onClick={() => onLayerChange(layer.id)}
-                    className={`min-h-[44px] rounded-xl border px-3 py-2 text-[10px] font-bold leading-tight transition-all ${
+                    className={`min-h-[44px] rounded-xl border px-3 py-2 text-[10px] font-bold leading-tight transition-colors ${
                       activeLayer === layer.id
                         ? "bg-cyan-600 border-cyan-500 text-white shadow-[0_0_10px_rgba(8,145,178,0.2)]"
                         : "bg-zinc-100 dark:bg-zinc-900/50 border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-500 hover:border-zinc-400 dark:hover:border-zinc-700"
@@ -217,6 +237,42 @@ export function ObservatorioSidebar({
                 ))}
               </div>
             </div>
+
+            {/* Filtro de Esfera Administrativa - apenas na camada de escolas */}
+            {activeLayer === "escola" && onToggleDependencia && (
+              <div className="shrink-0 pt-4 border-t border-zinc-200 dark:border-zinc-800/50">
+                <p className="mb-2.5 flex items-center gap-2 text-[10px] font-bold uppercase tracking-widest text-zinc-500">
+                  🏛️ Esfera Administrativa
+                </p>
+                <div className="flex flex-col gap-2">
+                  {DEPENDENCIA_OPTIONS.map((opt) => {
+                    const isActive = selectedDependencia.includes(opt.value);
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => onToggleDependencia(opt.value)}
+                        className={`flex items-center justify-between rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
+                          isActive
+                            ? "border-cyan-500 bg-cyan-500/10 text-cyan-700 dark:border-cyan-500/60 dark:text-cyan-300"
+                            : "border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300 dark:border-zinc-700 dark:bg-zinc-900/50 dark:text-zinc-400 dark:hover:border-zinc-600"
+                        }`}
+                      >
+                        <span>{opt.label}</span>
+                        {isActive && (
+                          <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-cyan-500 text-[10px] font-bold text-white">
+                            ✓
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="mt-2 text-[10px] text-zinc-500 dark:text-zinc-600">
+                  Selecione uma ou mais esferas para filtrar escolas por dependência administrativa.
+                </p>
+              </div>
+            )}
           </aside>
         </div>
       </div>

@@ -16,12 +16,21 @@ import {
 import { RadiusAnalysisToggle, RadiusAnalysisPanel } from "@/shell/components/radius-analysis";
 import { useIndicatorGroups } from "@/shell/hooks/use-indicator-groups";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
+import { A11yMenu } from "@/components/ui/a11y-menu";
+import { useCallback } from "react";
 import { useTheme } from "next-themes";
 import { useObservatorioShell } from "@/shell/hooks/use-observatorio-shell";
 import { getModule } from "@/core/registry/module-registry";
-import { JOAO_PESSOA_IBGE_ID } from "@/core/territory/territory-api";
+import {
+  JOAO_PESSOA_IBGE_ID,
+  NORDESTE_VIEWPORT,
+  getEstadoViewport,
+  normalizeEstadoId,
+  resolveDefaultEstadoId,
+} from "@/core/territory/territory-api";
 import type { ShellContextType } from "@/core/types/shell";
 import type { ObservatoryLayer } from "@/core/types/territory";
+import type { DependenciaAdministrativa } from "@/core/types/comparision";
 import { resolveLayerByZoom } from "@/core/geospatial/use-map-layers";
 import { startObservatorioTour } from "../components/tour/observatorio-tour";
 
@@ -68,7 +77,13 @@ function initialViewForLayer(layer: ObservatoryLayer): MapViewState {
     return { longitude: -34.86, latitude: -7.12, zoom: 9.5 };
   }
 
-  return { longitude: -34.86, latitude: -7.12, zoom: 4.9 };
+  // Camada de município: view padrão é a visão geral do Nordeste ("todos os
+  // estados"). Ao escolher uma UF no filtro, o mapa faz pan para o estado.
+  return {
+    longitude: NORDESTE_VIEWPORT.longitude,
+    latitude: NORDESTE_VIEWPORT.latitude,
+    zoom: NORDESTE_VIEWPORT.zoom,
+  };
 }
 
 function isMapStyleId(value: string | null): value is MapStyleId {
@@ -232,6 +247,7 @@ export function ObservatorioShell() {
     municipios,
     selected,
     selectEntity,
+    selectEntityAndSyncFilter,
     setActiveLayer,
     setDetailsOpen,
     activeModuleId,
@@ -241,7 +257,45 @@ export function ObservatorioShell() {
   } = useObservatorioShell(initialSidebarCollapsed);
 
   function handleEntityClick(entity: import("@/core/types/shell").MapEntity) {
-    selectEntity(entity);
+    selectEntityAndSyncFilter(entity);
+  }
+
+  function handleSetMunicipio(municipioId: string | null) {
+    filters.setMunicipio(municipioId);
+
+    const centroide = municipios.find((municipio) => municipio.id === municipioId)
+      ?.geoProps?._centroide as [number, number] | undefined;
+    if (!centroide) return;
+
+    suppressZoomLayerSync();
+    setMapViewState({
+      longitude: centroide[0],
+      latitude: centroide[1],
+      zoom: activeLayer === "municipio" ? 8 : activeLayer === "bairro" ? 12 : 13,
+    });
+  }
+
+  /**
+   * Seleção de estado — raiz do filtro em cascata territorial.
+   *
+   * - Limpar o campo (✕) volta ao estado padrão (`DEFAULT_ESTADO_UF`) em vez de
+   *   deixar o observatório sem recorte territorial.
+   * - Enquadra a UF escolhida no mapa e alinha a camada ativa ao nível estadual,
+   *   pois a cascata reseta município/bairro ao trocar de estado.
+   */
+  function handleSetEstado(estadoId: string | null) {
+    const nextEstadoId = estadoId ?? resolveDefaultEstadoId(estados);
+    if (!nextEstadoId) return;
+
+    filters.setEstado(nextEstadoId);
+
+    const viewport = getEstadoViewport(nextEstadoId);
+    setActiveLayer("municipio");
+    setMapViewState({
+      longitude: viewport.longitude,
+      latitude: viewport.latitude,
+      zoom: viewport.zoom,
+    });
   }
 
   const indicatorGroups = useIndicatorGroups(activeLayer, activeModuleId);
@@ -249,6 +303,7 @@ export function ObservatorioShell() {
   const [radiusMode, setRadiusMode] = useState(false);
   const [radiusMeters, setRadiusMeters] = useState(1000);
   const [radiusResult, setRadiusResult] = useState<import("@/shell/components/radius-analysis").RadiusAnalysisResult | null>(null);
+  const [selectedDependencia, setSelectedDependencia] = useState<DependenciaAdministrativa[]>([]);
   const darkMapStyle = isDarkMapStyle(mapVisualControls.styleId);
 
   const firstIndicatorFor = (moduleId: string, layer: ObservatoryLayer, preferredIndicatorId?: string) => {
@@ -306,6 +361,14 @@ export function ObservatorioShell() {
     }
     setActiveIndicatorId(indicatorId);
   };
+
+  const handleToggleDependencia = useCallback((dependencia: DependenciaAdministrativa) => {
+    setSelectedDependencia((prev) =>
+      prev.includes(dependencia)
+        ? prev.filter((d) => d !== dependencia)
+        : [...prev, dependencia],
+    );
+  }, []);
 
   /**
    * Lógica de navegação ao selecionar resultado da busca universal.
@@ -458,7 +521,9 @@ export function ObservatorioShell() {
     const queryState = {
       activeModuleId: searchParams.get("modulo"),
       bairroId: searchParams.get("bairro"),
-      estadoId: searchParams.get("estado"),
+      // Normaliza a UF recebida na URL: aceita "PB", "pb" ou nome do estado.
+      // Valor inválido é tratado como ausente (cai no default da plataforma).
+      estadoId: normalizeEstadoId(searchParams.get("estado")),
       layer: isLayer(queryLayer) ? queryLayer : null,
       municipioId: searchParams.get("municipio"),
       // undefined quando não há parâmetro explícito — nesse caso não mexemos
@@ -520,7 +585,8 @@ export function ObservatorioShell() {
           storageState = {
             activeModuleId: parsed.activeModuleId ?? null,
             bairroId: parsed.bairroId ?? null,
-            estadoId: parsed.estadoId ?? null,
+            // Sessão antiga pode ter gravado a sigla em caixa alta.
+            estadoId: normalizeEstadoId(parsed.estadoId ?? null),
             layer: parsedLayer,
             municipioId: parsed.municipioId ?? null,
             // Sempre recolhida ao restaurar de localStorage (comportamento
@@ -669,29 +735,6 @@ export function ObservatorioShell() {
       autoSelectDoneRef.current = true;
     }
   }, [filters.municipioId, filters.bairroId, bairros, municipios, selected?.id, selectEntity, activeLayer]);
-
-  // Auto-pan quando município muda via dropdown
-  useEffect(() => {
-    if (!initializedRef.current) return;
-    if (!filters.municipioId) return;
-
-    const municipio = municipios.find((m) => m.id === filters.municipioId);
-    if (!municipio?.geoProps) return;
-
-    const geoProps = municipio.geoProps as Record<string, unknown>;
-    const centroide = geoProps._centroide as [number, number] | undefined;
-
-    const zoomTarget = activeLayer === "municipio" ? 8 : activeLayer === "bairro" ? 12 : 13;
-
-    if (centroide) {
-      suppressZoomLayerSync();
-      setMapViewState({
-        longitude: centroide[0],
-        latitude: centroide[1],
-        zoom: zoomTarget,
-      });
-    }
-  }, [filters.municipioId, municipios, activeLayer]);
 
   // Persiste em localStorage
   useEffect(() => {
@@ -881,6 +924,9 @@ export function ObservatorioShell() {
               >
                 Voltar
               </Link>
+              <div className="a11y-menu">
+                <A11yMenu />
+              </div>
               <div className="theme-toggle">
                 <ThemeToggle />
               </div>
@@ -908,13 +954,18 @@ export function ObservatorioShell() {
             onLayerChange={(layer) => {
               suppressZoomLayerSync();
               setActiveLayer(layer);
-              setMapViewState(initialViewForLayer(layer));
+              setMapViewState((current) => ({
+                ...current,
+                zoom: initialViewForLayer(layer).zoom,
+              }));
             }}
             onSetBairro={filters.setBairro}
-            onSetEstado={filters.setEstado}
-            onSetMunicipio={filters.setMunicipio}
+            onSetEstado={handleSetEstado}
+            onSetMunicipio={handleSetMunicipio}
             onSearchSelect={handleSearchSelect}
             sidebarCollapsed={sidebarCollapsed}
+            selectedDependencia={selectedDependencia}
+            onToggleDependencia={handleToggleDependencia}
           />
 
           {/* O MAPA AGORA OCUPA 100% SEMPRE */}
@@ -945,6 +996,7 @@ export function ObservatorioShell() {
               radiusMode={radiusMode}
               radiusMeters={radiusMeters}
               onRadiusResult={setRadiusResult}
+              selectedDependencia={activeLayer === "escola" ? selectedDependencia : undefined}
             />
 
             {/* Floating indicator picker */}
