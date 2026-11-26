@@ -1,10 +1,5 @@
 const MIMIR_API_URL = process.env.NEXT_PUBLIC_NLP_API_URL as string;
 
-if (!MIMIR_API_URL) {
-  throw new Error(
-    "MIMIR_API_URL is not defined. Set NEXT_PUBLIC_NLP_API_URL in your environment variables."
-  );
-}
 
 export interface MimirRequest {
   mensagem: string;
@@ -35,8 +30,10 @@ export const COLECOES_DISPONIVEIS = [
 export async function sendMessage(
   message: string,
   colecoes?: string[],
-  ignorarCache: boolean = false
+  ignorarCache: boolean = false,
+  signal?: AbortSignal
 ): Promise<MimirResponse> {
+  if (!MIMIR_API_URL) throw new Error("O serviço do Mimir ainda não foi configurado.");
   const body: MimirRequest = { mensagem: message };
   if (colecoes && colecoes.length > 0) {
     body.colecoes = colecoes;
@@ -51,6 +48,7 @@ export async function sendMessage(
       "Content-Type": "application/json",
     },
     body: JSON.stringify(body),
+    signal,
   });
 
   if (!res.ok) {
@@ -66,5 +64,14 @@ export async function sendMessage(
   }
 
   const data: MimirResponse = await res.json();
+  if (!data || typeof data.resposta !== "string") throw new Error("O serviço retornou uma resposta inválida.");
+  for (const value of [data.colunas, data.rotulos, data.colecoes_consultadas]) {
+    if (value !== undefined && (!Array.isArray(value) || !value.every(item => typeof item === "string"))) {
+      throw new Error("O serviço retornou metadados inválidos.");
+    }
+  }
+  if (data.payload !== undefined && (!Array.isArray(data.payload) || !data.payload.every(row => row !== null && typeof row === "object" && !Array.isArray(row)))) {
+    throw new Error("O serviço retornou uma tabela inválida.");
+  }
   return data;
 }

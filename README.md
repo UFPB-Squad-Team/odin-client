@@ -37,6 +37,8 @@ npm run lint
 
 ## Variáveis de ambiente
 
+O assistente Mimir usa `NEXT_PUBLIC_NLP_API_URL` com o endpoint completo do serviço NLP. Veja a [documentação do Mimir](./docs/mimir.md) para capacidades, histórico local, configuração e contrato HTTP.
+
 | Variável | Obrigatória | Descrição |
 |---|---|---|
 | `NEXT_PUBLIC_API_BASE_URL` | Sim | URL base da API ODIN |
