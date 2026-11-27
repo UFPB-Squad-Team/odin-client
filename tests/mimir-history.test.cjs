@@ -42,13 +42,29 @@ test('updates the origin chat independently of which conversation is currently s
 
 test('round trips draft, sound, query retry parameters and chooses an existing active chat', () => {
   const chat = newConversation();
+  chat.conversaId = 'c7e03556-b8b4-4a09-a263-e80c3a29b952';
   chat.draft = 'Rascunho'; chat.ignoreCache = true;
   chat.messages = [{ id: 'q', role: 'user', content: 'Pergunta', createdAt: 1, status: 'interrupted', retry: { text: 'Pergunta', collections: ['bairros'], ignoreCache: true } }];
   const history = decodeHistory(JSON.stringify({ version: 2, chats: [chat], activeChatId: 'deleted', sound: true }));
   assert.equal(history.activeChatId, chat.id);
   assert.equal(history.sound, true);
   assert.equal(history.chats[0].draft, 'Rascunho');
+  assert.equal(history.chats[0].conversaId, chat.conversaId);
   assert.deepEqual(roundTrip(history.chats[0].messages[0].retry), { text: 'Pergunta', collections: ['bairros'], ignoreCache: true });
+});
+
+test('server context is isolated per chat and absent from old or new conversations', () => {
+  const first = newConversation(), second = newConversation();
+  first.conversaId = 'c7e03556-b8b4-4a09-a263-e80c3a29b952';
+  const stored = decodeHistory(JSON.stringify({ ...emptyHistory(), chats: [first, second], activeChatId: second.id }));
+  assert.equal(stored.chats[0].conversaId, first.conversaId);
+  assert.equal(stored.chats[1].conversaId, undefined);
+  first.messages = [{ id: 'expired', role: 'user', content: 'Pergunta', createdAt: 1, status: 'error', error: 'expired' }];
+  const reset = updateConversation({ ...stored, chats: [first, second] }, first.id, chat => ({ ...chat, conversaId: undefined }));
+  const reloaded = decodeHistory(JSON.stringify(reset));
+  assert.equal(reloaded.chats[0].conversaId, undefined);
+  assert.equal(reloaded.chats[0].messages[0].error, 'expired');
+  assert.equal(reloaded.chats[0].messages[0].content, 'Pergunta');
 });
 
 test('search handles accents and CSV escapes quotes, line breaks, separators and formulas', () => {

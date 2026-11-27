@@ -7,11 +7,14 @@ export interface MimirMessage {
   createdAt: number;
   response?: Partial<MimirResponse>;
   status?: "complete" | "error" | "cancelled" | "interrupted";
+  error?: "expired" | "busy";
   retry?: { text: string; collections: string[]; ignoreCache: boolean };
 }
 
 export interface MimirConversation {
   id: string;
+  /** Server context identifier; scoped to this local conversation only. */
+  conversaId?: string;
   title: string;
   messages: MimirMessage[];
   selectedColecoes: string[];
@@ -72,11 +75,13 @@ export function decodeHistory(raw: string, legacy = false): MimirHistory {
         content: msg.content, createdAt: typeof msg.createdAt === "number" ? msg.createdAt : Number(chat.createdAt),
         response: response as Partial<MimirResponse> | undefined,
         status: ["complete", "error", "cancelled", "interrupted"].includes(String(msg.status)) ? msg.status as MimirMessage["status"] : "complete",
+        error: msg.error === "expired" || msg.error === "busy" ? msg.error : undefined,
         retry: msg.retry as MimirMessage["retry"],
       };
     });
     return {
       id: chat.id, title: chat.title, messages, selectedColecoes: chat.selectedColecoes,
+      conversaId: !legacy && typeof chat.conversaId === "string" && chat.conversaId.trim() ? chat.conversaId : undefined,
       draft: typeof chat.draft === "string" ? chat.draft : "", ignoreCache: chat.ignoreCache === true,
       createdAt: chat.createdAt, updatedAt: chat.updatedAt
     };

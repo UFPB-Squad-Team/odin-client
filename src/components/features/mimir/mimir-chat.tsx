@@ -67,7 +67,7 @@ function Message({ message, busy, onRetry }: { message: MimirMessage; busy: bool
   const user = message.role === "user";
   const response = message.response;
   const table = responseTable(response);
-  const source = response?.fonte ? ({ rag: "Consulta às bases", cache: "Resposta reutilizada", fallback: "Resposta alternativa" }[response.fonte] ?? "") : "";
+  const source = response?.fonte ? ({ dados: "Consulta às bases", rag: "Síntese com evidências", conversa: "Histórico da conversa", cache: "Resposta reutilizada", fallback: "Resposta alternativa" }[response.fonte] ?? "") : "";
   const confidence = response?.confianca ? ({ alta: "Alta confiança", media: "Confiança média", baixa: "Baixa confiança" }[response.confianca] ?? "") : "";
   return <article className={`${styles.message} ${user ? styles.userMessage : ""}`} aria-label={user ? "Sua pergunta" : "Resposta do Mimir"}>
     {!user && <div className={styles.messageAuthor}><MimirIcon size={22} /><strong>Mimir</strong><span>ODIN</span></div>}
@@ -76,7 +76,7 @@ function Message({ message, busy, onRetry }: { message: MimirMessage; busy: bool
       {(source || confidence || response?.colecoes_consultadas?.length) && <div className={styles.metadata}>{source && <span>{source}</span>}{response?.colecoes_consultadas?.map(base => <span key={base}>{COLECOES_DISPONIVEIS.find(c => c.id === base)?.label ?? base}</span>)}{confidence && <span data-confidence={response?.confianca}>{confidence}</span>}</div>}
       <div className={styles.messageActions}><button onClick={async () => { try { await navigator.clipboard.writeText(message.content); setCopyState("Copiado"); } catch { setCopyState("Não foi possível copiar"); } }}>{copyState === "Copiado" ? <Check size={14} /> : <Copy size={14} />}{copyState || "Copiar resposta"}</button><time dateTime={new Date(message.createdAt).toISOString()}>{new Date(message.createdAt).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}</time></div><span role="status" className="sr-only">{copyState}</span>
     </>}
-    {user && message.status !== "complete" && !busy && message.retry && <div className={styles.requestError} role="status"><span>{message.status === "cancelled" ? "Consulta cancelada." : message.status === "error" ? "Não foi possível consultar o Mimir. Tente novamente em instantes." : "A consulta foi interrompida antes de terminar."}</span><button onClick={onRetry}>Tentar novamente</button></div>}
+    {user && message.status !== "complete" && !busy && message.retry && <div className={styles.requestError} role="status"><span>{message.status === "cancelled" ? "Consulta cancelada." : message.error === "expired" ? "O contexto desta conversa expirou ou não existe mais. Seu histórico local foi preservado. Tente novamente para iniciar um novo contexto." : message.error === "busy" ? "Há uma mensagem em andamento nesta conversa. Aguarde antes de tentar novamente." : message.status === "error" ? "Não foi possível consultar o Mimir. Tente novamente em instantes." : "A consulta foi interrompida antes de terminar."}</span><button onClick={onRetry}>{message.error === "expired" ? "Iniciar novo contexto" : "Tentar novamente"}</button></div>}
   </article>;
 }
 

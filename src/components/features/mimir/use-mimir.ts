@@ -1,7 +1,7 @@
 ﻿"use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { sendMessage } from "@/core/mimir-service";
+import { MimirApiError, sendMessage } from "@/core/mimir-service";
 import { decodeHistory, emptyHistory, HISTORY_KEY, LEGACY_KEY, newConversation, updateConversation } from "@/core/mimir-history";
 import type { MimirConversation, MimirHistory, MimirMessage } from "@/core/mimir-history";
 
@@ -109,19 +109,23 @@ export function useMimir() {
     setPending(Array.from(requests.current.keys()));
     patch(id, current => ({ ...current, draft: retryId ? current.draft : "", updatedAt: Date.now(),
       title: current.messages.length === 0 && current.title === "Nova conversa" ? query.text.slice(0, 64) : current.title,
-      messages: retryId ? current.messages.map(msg => msg.id === retryId ? { ...msg, status: "interrupted" } : msg) :
+      messages: retryId ? current.messages.map(msg => msg.id === retryId ? { ...msg, status: "interrupted", error: undefined } : msg) :
         [...current.messages, { id: messageId, role: "user", content: query.text, createdAt: Date.now(), retry: query, status: "interrupted" }],
     }));
     try {
-      const response = await sendMessage(query.text, query.collections, query.ignoreCache, controller.signal);
+      const response = await sendMessage(query.text, query.collections, query.ignoreCache, controller.signal, chat.conversaId);
       if (controller.signal.aborted || !live.current) return;
       const reply: MimirMessage = { id: crypto.randomUUID(), role: "mimir", content: response.resposta, response, createdAt: Date.now(), status: "complete" };
-      patch(id, current => ({ ...current, updatedAt: Date.now(), messages: [...current.messages.map(msg => msg.id === messageId ? { ...msg, status: "complete" as const } : msg), reply] }));
+      patch(id, current => ({ ...current, conversaId: response.conversa_id ?? current.conversaId,
+        updatedAt: Date.now(), messages: [...current.messages.map(msg => msg.id === messageId ? { ...msg, status: "complete" as const, error: undefined } : msg), reply] }));
       if (state.current.chats.some(c => c.id === id) && document.visibilityState === "visible") play("done");
-    } catch {
+    } catch (error) {
       if (!live.current) return;
-      patch(id, current => ({ ...current, messages: current.messages.map(msg => msg.id === messageId ?
-        { ...msg, status: controller.signal.aborted ? "cancelled" : "error" } : msg) }));
+      const failure = !controller.signal.aborted && error instanceof MimirApiError ?
+        error.status === 404 && chat.conversaId ? "expired" : error.status === 409 ? "busy" : undefined : undefined;
+      patch(id, current => ({ ...current, conversaId: failure === "expired" ? undefined : current.conversaId,
+        messages: current.messages.map(msg => msg.id === messageId ?
+          { ...msg, status: controller.signal.aborted ? "cancelled" : "error", error: failure } : msg) }));
     } finally {
       if (requests.current.get(id) === controller) requests.current.delete(id);
       if (live.current) setPending(Array.from(requests.current.keys()));
